@@ -410,3 +410,79 @@ Chronological log of verified compiler builds, Z3 equivalence proofs, and latenc
   - `warning_count`: `0`
 - **Notes**: Removed duplicate frontend unit execution after initial profile run. Native SystemC and optional Z3 suites not run.
 
+## [2026-12-28T08:51:44+00:00] `RTL1` — Fixed local array lowering on external RTL
+- **Commit**: `778c700` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `python3 $EXTERNAL_RUNNERS/x6-baseline.py target/debug/svcc $PRIMARY_RTL`
+- **Measured Metrics**:
+  - `exit`: `1`
+  - `extension_pass`: `5`
+  - `integration_fail`: `1`
+  - `native_fail`: `5`
+  - `native_pass`: `14`
+- **Notes**: Input manifest 7667948bd35caf69f447fec43ff282e855cd9ceb3fb466042907407fcda53498. Only header generation measured. Task call and generated clock diagnostics remain.
+
+## [2026-12-28T08:52:31+00:00] `RTL2` — Automatic task lowering on external RTL
+- **Commit**: `778c700` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `python3 $EXTERNAL_RUNNERS/x6-baseline.py target/debug/svcc $PRIMARY_RTL`
+- **Measured Metrics**:
+  - `exit`: `1`
+  - `extension_pass`: `5`
+  - `integration_fail`: `1`
+  - `native_pass`: `19`
+- **Notes**: Same manifest as RTL1. The integration harness rejects a falling-edge sampled gate. Header generation only.
+
+## [2026-12-28T08:53:40+00:00] `RTL3` — Clock enable extraction and nested falling-edge diagnostic
+- **Commit**: `778c700` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `python3 $EXTERNAL_RUNNERS/x6-baseline.py target/debug/svcc $PRIMARY_RTL`
+- **Measured Metrics**:
+  - `exit`: `1`
+  - `extension_pass`: `5`
+  - `integration_fail`: `1`
+  - `native_pass`: `19`
+- **Notes**: The previous rising-only variant cannot represent the nested negative-edge memory process. Debug trace of the integration probe confirmed the cause.
+
+## [2026-12-28T08:55:45+00:00] `RTL4` — SV differential test initialization and regression
+- **Commit**: `778c700` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `SVCC_RTL_SIM=1 SVCC_RTL_PROVE=1 ./scripts/check.sh --profile rtl`
+- **Measured Metrics**:
+  - `compared_edges`: `2048`
+  - `corpus_failed`: `0`
+  - `corpus_proved`: `50`
+  - `defparam_tests`: `4`
+  - `exit`: `0`
+- **Notes**: Integration header probe succeeded after sampled gate support. Initial simulation failed at the first edge with X on an untriggered @* block. Testbench now drives the initial data after time zero to trigger both sides. No claim of time-zero equivalence. The 50 solver results apply to the existing corpus only.
+
+## [2026-12-28T08:57:16+00:00] `RTL5` — Final frontend regressions and optional solver profile
+- **Commit**: `778c700` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `SVCC_RTL_SIM=1 SVCC_RTL_PROVE=1 ./scripts/check.sh --profile rtl`
+- **Measured Metrics**:
+  - `bounded`: `0`
+  - `compared_edges`: `2048`
+  - `corpus_failed`: `0`
+  - `corpus_proved`: `50`
+  - `exit`: `0`
+  - `failed`: `0`
+  - `rust_tests_passed`: `44`
+  - `uncovered`: `0`
+- **Notes**: Five new frontend tests and Icarus differential probe passed in the preceding simulation-only profile (40 tests) and here. Includes four defparam proof tests. Native SystemC integration excluded.
+
+## [2026-12-28T08:57:16+00:00] `RTL6` — External primary corpus translation after frontend changes
+- **Commit**: `778c700` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `python3 $EXTERNAL_RUNNERS/x6-baseline.py target/debug/svcc $PRIMARY_RTL`
+- **Measured Metrics**:
+  - `exit`: `0`
+  - `extension_pass`: `5`
+  - `failed`: `0`
+  - `integration_pass`: `1`
+  - `native_pass`: `19`
+- **Notes**: Same manifest as RTL1. Executable SHA256 b63bd1ff361cb57335b6a2d247b208a0e9f18d685871396637126deb7b055814. Default parameters, nonempty headers only. No external RTL equivalence claim.
+
+## [2026-12-28T08:57:17+00:00] `RTL7` — Secondary corpus translation after frontend changes
+- **Commit**: `778c700` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `$EXTERNAL_RUNNERS/harness-baseline.sh target/debug/svcc $SECONDARY_RTL`
+- **Measured Metrics**:
+  - `exit`: `0`
+  - `failed`: `0`
+  - `headers`: `18`
+- **Notes**: Same executable as RTL6. Nonempty headers only. No design sources, generated artifacts or simulation data included.
+

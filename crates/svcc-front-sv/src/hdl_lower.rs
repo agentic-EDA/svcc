@@ -1,3 +1,4 @@
+// Modified by agentic-EDA: lower local arrays, automatic tasks and sampled clock gates.
 //! Synthesizable SystemVerilog -> typed `svcc_ir::hdl` design lowering.
 //!
 //! Works on `svlang`'s elaborated design (parameters and generate constructs resolved, one
@@ -18,10 +19,10 @@ use svcc_ir::hdl::{
 use svcc_ir::SvccError;
 use svcc_svlang::edition::EditionPolicy;
 use svcc_svlang::elab::{
-    extract_subroutine_formals, resolve_loc_expansion, BinaryOp, CVal, Child, ElabItem,
-    ElabItemKind, ElaboratedDesign, ExprArena, ExprBinder, ExprId, ExprKind, InsideItem,
-    InstanceId, Loc, LocalBinding, LocalId, PortDir, RtlType, SymbolId, SymbolKind, SysFunc,
-    UnaryOp,
+    extract_subroutine_formals, parse_arg_list_slots, resolve_call_arg_map, resolve_loc_expansion,
+    BinaryOp, CVal, Child, ElabItem, ElabItemKind, ElaboratedDesign, ExprArena, ExprBinder, ExprId,
+    ExprKind, InsideItem, InstanceId, Loc, LocalBinding, LocalId, PortDir, RtlType, SymbolId,
+    SymbolKind, SysFunc, UnaryOp,
 };
 use svcc_svlang::source::{
     compile_filelist, Dialect, Env, FileList, ProcessEnv, Severity as FileListSeverity,
@@ -224,6 +225,7 @@ struct ModState {
     instances: Vec<hdl::Instance>,
     func_names: HashMap<(usize, NodeId, String), String>,
     func_stack: Vec<(usize, NodeId, String)>,
+    task_stack: Vec<(usize, NodeId)>,
     /// Helper signals created for edges on expressions, by expression.
     edge_glue: HashMap<String, String>,
     /// Scalarize unpacked struct module variables: `(SymbolId, field_path) -> signal name`.
@@ -275,6 +277,7 @@ struct Ctx {
     /// Visible local bindings; later entries shadow earlier ones.
     locals: Vec<(String, LocalBinding)>,
     local_names: HashMap<u32, (String, Ty)>,
+    array_locals: HashSet<String>,
     /// Explicit `static` procedural locals promoted to module-level signals (`LocalId.0 -> (sig_name, ty)`).
     static_local_sigs: HashMap<u32, (String, Ty)>,
     /// Scalarized local unpacked struct fields (`(LocalId.0, field_path) -> (local_name, ty)`).
@@ -298,6 +301,7 @@ impl Ctx {
             gen_consts: gen_consts.to_vec(),
             locals: Vec::new(),
             local_names: HashMap::new(),
+            array_locals: HashSet::new(),
             static_local_sigs: HashMap::new(),
             local_unpacked_structs: HashMap::new(),
             readonly_locals: HashSet::new(),
@@ -344,7 +348,14 @@ struct Lowerer<'a> {
 }
 
 /// A clock variant of a module: (module, clock port, inverted, gated).
-type VariantKey = (String, String, bool, bool);
+type VariantKey = (String, String, bool, GateMode);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum GateMode {
+    Ungated,
+    RisingOnly,
+    BothEdges,
+}
 
 fn ity(t: &RtlType) -> Option<Ty> {
     t.integral_shape().map(|(w, s, _)| Ty::new(w, s))
@@ -1529,6 +1540,7 @@ impl<'a> Lowerer<'a> {
                     false,
                     &mut body,
                     None,
+                    pc.loc,
                 );
                 let proc_name = self.m.unique(&format!("sink_{g}"));
                 let macro_expansion = self.macro_exp(pc.loc);
@@ -2803,6 +2815,36 @@ impl<'a> Lowerer<'a> {
             });
             let is_explicit_static = own.contains(&"static");
             let is_explicit_auto = own.contains(&"automatic");
+            if is_explicit_static && !self.m.task_stack.is_empty() {
+                self.err(loc, "static task locals cannot be inlined");
+                continue;
+            }
+            // Keep the array type for svlang binding. In the IR each element occupies
+            // a lane of an unsigned local, with the lowest numerical index in lane 0.
+            if let RtlType::UnpackedArray { elem, dims } = &rty {
+                let width = match dims.as_slice() {
+                    [(l, r)] if i32::try_from(*l).is_ok() && i32::try_from(*r).is_ok() => {
+                        u32::try_from(l.abs_diff(*r) + 1)
+                            .ok()
+                            .and_then(|n| n.checked_mul(ity(elem)?.w))
+                    }
+                    _ => None,
+                };
+                let Some(w) = width.filter(|w| *w > 0 && *w <= i32::MAX as u32) else {
+                    self.err(loc, format!("local array '{name}' requires one fixed dimension with 32-bit bounds and packed integral elements"));
+                    continue;
+                };
+                if is_explicit_static || init.is_some() {
+                    self.err(
+                        loc,
+                        format!("static or initialized local array '{name}' is not supported"),
+                    );
+                    continue;
+                }
+                let storage = self.new_local(ctx, &name, rty, Ty::unsigned(w));
+                ctx.array_locals.insert(storage);
+                continue;
+            }
             if let RtlType::UnpackedStruct {
                 is_union: false, ..
             } = &rty
@@ -3512,14 +3554,122 @@ impl<'a> Lowerer<'a> {
                     self.note(loc, "system task call skipped");
                     return;
                 }
+                self.inline_task(tree, e, ctx, out);
+                return;
             }
             _ => {}
         }
         let loc = self.node_loc(ctx, tree, e);
         self.err(
             loc,
-            "expression statement is not an assignment (task calls are not supported)",
+            "expression statement is not an assignment or task call",
         );
+    }
+
+    /// Inline a zero-time automatic task. Copy inputs before the body can
+    /// change module signals. Bind the body in its declaration scope, never
+    /// in the caller's local scope. Signal NBAs stay in the caller process.
+    fn inline_task(&mut self, tree: usize, call: NodeId, caller: &mut Ctx, out: &mut Vec<Stmt>) {
+        let loc = self.node_loc(caller, tree, call);
+        let t = &self.trees[tree];
+        let Some(target) = t.child(call, SyntaxKind::NameExpr) else {
+            self.err(loc, "expected a local task name");
+            return;
+        };
+        let raw = t.bare_text(target);
+        let name = raw.trim().trim_start_matches('\\');
+        let Some((ElabItemKind::TaskDecl, tr, decl, Some(owner), prefix)) = self
+            .design
+            .resolve_subroutine(caller.inst, &caller.prefix, None, name)
+        else {
+            self.err(loc, format!("expected a module task '{name}'"));
+            return;
+        };
+        let dt = &self.trees[tr];
+        if owner != caller.inst
+            || caller.func_ret.is_some()
+            || !own_toks(dt, decl).contains(&"automatic")
+        {
+            self.err(
+                loc,
+                format!("only same-module automatic tasks in processes are supported: '{name}'"),
+            );
+            return;
+        }
+        if self.m.task_stack.contains(&(tr, decl)) {
+            self.err(loc, format!("recursive task '{name}' is not supported"));
+            return;
+        }
+        let Some(body) = dt.child(decl, SyntaxKind::Body) else {
+            self.err(loc, format!("task '{name}' has no body"));
+            return;
+        };
+        let formals = extract_subroutine_formals(dt, decl);
+        let names: Vec<_> = formals.iter().map(|f| f.name.as_str()).collect();
+        let slots = parse_arg_list_slots(t, t.child(call, SyntaxKind::ArgList));
+        let mut diags = Vec::new();
+        let args = resolve_call_arg_map(&slots, &names, &format!("task '{name}'"), loc, &mut diags);
+        let Some(args) = args.filter(|_| diags.is_empty()) else {
+            self.err(loc, format!("invalid argument list for task '{name}'"));
+            return;
+        };
+        let gen = self
+            .design
+            .instance(owner)
+            .items
+            .iter()
+            .find(|it| it.tree == tr && it.node == decl && it.scope_prefix == prefix)
+            .map(|it| it.gen_consts.as_slice())
+            .unwrap_or_default();
+        let mut ctx = Ctx::new(owner, &prefix, gen);
+        ctx.allow_nba = caller.allow_nba;
+        ctx.used.clone_from(&caller.used);
+        let mut stmts = Vec::new();
+        for (formal, actual) in formals.into_iter().zip(args) {
+            if !matches!(formal.dir, PortDir::Input) {
+                self.err(loc, format!("task '{name}' supports only input arguments"));
+                return;
+            }
+            let Some(actual) = actual else {
+                self.err(
+                    loc,
+                    format!("missing argument '{}' of task '{name}'", formal.name),
+                );
+                return;
+            };
+            let mut arena = ExprArena::new();
+            let Some(rty) = self.with_binder(&ctx, &mut arena, |b| {
+                b.resolve_subroutine_dtype(tr, formal.dtype, formal.decl, Some(owner), &prefix)
+            }) else {
+                return;
+            };
+            let Some(ty) = ity(&rty) else {
+                self.err(loc, "task inputs must be packed integral values");
+                return;
+            };
+            let Some(arg) = self.lower_expr_assigned(tree, actual, &rty, caller) else {
+                return;
+            };
+            let local = self.new_local(&mut ctx, &formal.name, rty, ty);
+            stmts.push(Stmt::Assign {
+                lhs: Lval {
+                    base: LvBase::Local { name: local, ty },
+                    sel: None,
+                },
+                rhs: coerce(arg, ty),
+                nonblocking: false,
+            });
+        }
+        self.m.task_stack.push((tr, decl));
+        for stmt in dt.children(body) {
+            self.stmt(tr, stmt, &mut ctx, &mut stmts);
+        }
+        self.m.task_stack.pop();
+        caller.used = ctx.used;
+        out.push(Stmt::Block {
+            locals: ctx.decls,
+            body: stmts,
+        });
     }
 
     fn assignment(
@@ -3611,7 +3761,7 @@ impl<'a> Lowerer<'a> {
                 };
                 lvs.append(&mut plvs);
             }
-            self.assign_lvals(lvs, rhs, nb, out, Some(ctx));
+            self.assign_lvals(lvs, rhs, nb, out, Some(ctx), loc);
             return;
         }
         let Some(lhs_b) = self.with_binder(ctx, &mut arena, |b| b.bind_self(tree, lhs_n)) else {
@@ -3707,7 +3857,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
         };
-        self.assign_lvals(lvs, rhs, nb, out, Some(ctx));
+        self.assign_lvals(lvs, rhs, nb, out, Some(ctx), loc);
     }
 
     /// Whole unpacked array assignment: a copy from another array of the same shape, or an
@@ -4604,7 +4754,22 @@ impl<'a> Lowerer<'a> {
         nb: bool,
         out: &mut Vec<Stmt>,
         ctx: Option<&mut Ctx>,
+        loc: Loc,
     ) {
+        // Local temporaries have no NBA storage. Never silently turn a
+        // deferred array or automatic task write into a blocking assignment.
+        if nb {
+            for lv in &lvs {
+                if let LvBase::Local { name, .. } = &lv.base {
+                    if !self.m.task_stack.is_empty()
+                        || ctx.as_ref().is_some_and(|c| c.array_locals.contains(name))
+                    {
+                        self.err(loc, format!("nonblocking write to local array or automatic task variable '{name}' is unsupported"));
+                        return;
+                    }
+                }
+            }
+        }
         let width = |lv: &Lval| lv.sel.as_ref().map(|s| s.w).unwrap_or(lv.base.ty().w);
         let target_ty = |lv: &Lval| match &lv.sel {
             Some(s) => Ty::unsigned(s.w),
@@ -4732,6 +4897,17 @@ impl<'a> Lowerer<'a> {
                     sel: None,
                 })
             }
+            ExprKind::ArrayIndex { base, index, dim }
+                if matches!(a.get(*base).kind, ExprKind::Local(_)) =>
+            {
+                let p = self.lval(a, *base, ctx)?;
+                let w = ity(&node.ty)?.w;
+                let Some(pos) = self.local_lane(a, *index, *dim, w, ctx)? else {
+                    self.err(loc, "constant local array write index is out of range");
+                    return None;
+                };
+                Some(compose(p, pos, w))
+            }
             ExprKind::ArrayIndex { .. } => {
                 let (name, idx, ty) = self.array_elem(a, id, ctx)?;
                 Some(Lval {
@@ -4749,6 +4925,12 @@ impl<'a> Lowerer<'a> {
                 let pw = a.get(*base).ty.bit_width().unwrap_or(1);
                 let pos = self.norm_index(a, *index, *bounds, *elem_width, 0, pw, ctx)?;
                 match pos {
+                    Some(pos)
+                        if pos.lo_dyn.is_some() && ctx.array_locals.contains(p.base.name()) =>
+                    {
+                        self.err(loc, "dynamic subselect writes inside a local array element are not supported");
+                        None
+                    }
                     Some(pos) => Some(compose(p, pos, *elem_width)),
                     None => {
                         self.err(loc, "constant index is out of range");
@@ -4787,6 +4969,12 @@ impl<'a> Lowerer<'a> {
                 let w = width * elem_width;
                 let pos = self.norm_index(a, *base_idx, *bounds, *elem_width, adj, pw, ctx)?;
                 match pos {
+                    Some(pos)
+                        if pos.lo_dyn.is_some() && ctx.array_locals.contains(p.base.name()) =>
+                    {
+                        self.err(loc, "dynamic subselect writes inside a local array element are not supported");
+                        None
+                    }
                     Some(pos) => Some(compose(p, pos, w)),
                     None => {
                         self.err(loc, "constant part select is out of range");
@@ -4845,6 +5033,57 @@ impl<'a> Lowerer<'a> {
                 None
             }
         }
+    }
+
+    // A lane is a bit slice, not a module memory. Check the element index
+    // before scaling so that a large invalid index cannot wrap into a valid lane.
+    fn local_lane(
+        &mut self,
+        a: &ExprArena,
+        index: ExprId,
+        (l, r): (i128, i128),
+        w: u32,
+        ctx: &Ctx,
+    ) -> Option<Option<Pos>> {
+        let (low, high) = (l.min(r), l.max(r));
+        if let Some(cv) = &a.get(index).cval {
+            if !cv.known() {
+                return Some(None);
+            }
+            let i = cv.i();
+            return Some((low..=high).contains(&i).then(|| Pos {
+                lo: (i - low) as u32 * w,
+                lo_dyn: None,
+            }));
+        }
+        let ix = self.conv(a, index, ctx)?;
+        if ix.ty().w > 64 {
+            self.err(a.get(index).loc, "local array index exceeds 64 bits");
+            return None;
+        }
+        // A 64-bit unsigned value must not alias a negative array index.
+        if ix.ty() == Ty::unsigned(64) && low < 0 {
+            self.err(
+                a.get(index).loc,
+                "unsigned 64-bit index on a negative local array range is unsupported",
+            );
+            return None;
+        }
+        let ty = Ty::unsigned(64);
+        let count = (high - low + 1) as u64;
+        let relative = bin(BinOp::Sub, coerce(ix, ty), Expr::konst(ty, low as u64), ty);
+        let valid = bin(BinOp::Lt, relative.clone(), Expr::konst(ty, count), Ty::BIT);
+        // Place out-of-range accesses just beyond the end of the local.
+        let offset = Expr::Cond {
+            cond: Box::new(valid),
+            then_e: Box::new(bin(BinOp::Mul, relative, Expr::konst(ty, w as u64), ty)),
+            else_e: Box::new(Expr::konst(ty, count * w as u64)),
+            ty,
+        };
+        Some(Some(Pos {
+            lo: 0,
+            lo_dyn: Some(offset),
+        }))
     }
 
     /// Resolves an unpacked array element reference to `(array name, element offsets, element type)`.
@@ -5322,6 +5561,14 @@ impl<'a> Lowerer<'a> {
                 Some(slice_of(b, pos, width * elem_width, ty))
             }
             ExprKind::ArrayIndex { base, index, dim } => {
+                if let ExprKind::Local(lid) = a.get(*base).kind {
+                    let (name, storage) = ctx.local_names.get(&lid.0).cloned().or_else(|| {
+                        self.err(loc, "unbound local array");
+                        None
+                    })?;
+                    let pos = self.local_lane(a, *index, *dim, ty.w, ctx)?;
+                    return Some(slice_of(Expr::Local { name, ty: storage }, pos, ty.w, ty));
+                }
                 if let Some(items) = self.const_table(a, *base, ctx) {
                     // Lookup in a constant table (unpacked parameter): a selection chain.
                     let (arena2, elems) = items;
@@ -6103,6 +6350,7 @@ struct ClockFn {
     clk: String,
     inv: bool,
     ens: Vec<Expr>,
+    mode: GateMode,
 }
 
 /// Removes width-preserving conversions around a 1-bit expression.
@@ -6353,7 +6601,7 @@ impl<'v> ClockView<'v> {
         &self,
         sig: &str,
         fns: &HashMap<String, HashMap<String, ClockFn>>,
-    ) -> Option<(String, bool, Vec<Expr>)> {
+    ) -> Option<(String, bool, Vec<Expr>, GateMode)> {
         let sig = self.resolve(sig);
         for p in self.processes {
             if !matches!(p.kind, ProcKind::Comb) {
@@ -6366,7 +6614,7 @@ impl<'v> ClockView<'v> {
                 continue;
             }
             if let Some(src) = inverted_sig(rhs) {
-                return Some((self.resolve(src), true, Vec::new()));
+                return Some((self.resolve(src), true, Vec::new(), GateMode::Ungated));
             }
             // One bit of a vector of clocks (`.clk(gclk[i][k])`): follow it to whatever
             // writes that bit.
@@ -6392,7 +6640,7 @@ impl<'v> ClockView<'v> {
                 }
                 if let (1, Expr::Sig { name: v, .. }) = (ty.w, base) {
                     if let Some(src) = self.bit_source(v, lo) {
-                        return Some((self.resolve(&src), false, Vec::new()));
+                        return Some((self.resolve(&src), false, Vec::new(), GateMode::Ungated));
                     }
                 }
             }
@@ -6408,8 +6656,8 @@ impl<'v> ClockView<'v> {
                         continue;
                     };
                     let clk = self.resolve(c);
-                    if let Some(en) = self.latch_enable(l, &clk) {
-                        return Some((clk, false, vec![en]));
+                    if let Some((en, mode)) = self.gate_enable(l, &clk) {
+                        return Some((clk, false, vec![en], mode));
                     }
                 }
             }
@@ -6450,7 +6698,7 @@ impl<'v> ClockView<'v> {
                 if missing.get() {
                     return None;
                 }
-                return Some((clk, f.inv, ens));
+                return Some((clk, f.inv, ens, f.mode));
             }
         }
         None
@@ -6458,22 +6706,27 @@ impl<'v> ClockView<'v> {
 
     /// Follows `sig` back to its root clock. `posedge` is the edge the register uses. Returns
     /// the root, the edge on the root, and the enables. `None` when nothing is derived, or the
-    /// derivation cannot be expressed as an edge with enables (a falling edge of a gated
+    /// derivation cannot be expressed as an edge with enables (a falling edge of a latch-gated
     /// clock, an enable that reads its own clock).
     fn derive(
         &self,
         sig: &str,
         posedge: bool,
         fns: &HashMap<String, HashMap<String, ClockFn>>,
-    ) -> Option<(String, bool, Vec<Expr>)> {
+    ) -> Option<(String, bool, Vec<Expr>, GateMode)> {
         let mut cur = self.resolve(sig);
         let mut pos = posedge;
         let mut ens: Vec<Expr> = Vec::new();
         let mut steps = 0;
-        while let Some((src, inv, more)) = self.step(&cur, fns) {
+        let mut mode = GateMode::Ungated;
+        while let Some((src, inv, more, next)) = self.step(&cur, fns) {
             if !more.is_empty() {
-                // A gated clock rises with its clock; its falling edge has no enable form.
-                if !pos {
+                // A latch's current input need not equal its held value at
+                // the falling edge. Only sampled gates support both edges.
+                if next == GateMode::RisingOnly || mode == GateMode::Ungated {
+                    mode = next;
+                }
+                if !pos && next == GateMode::RisingOnly {
                     return None;
                 }
                 for e in &more {
@@ -6491,7 +6744,7 @@ impl<'v> ClockView<'v> {
                 return None;
             }
         }
-        (steps > 0).then_some((cur, pos, ens))
+        (steps > 0).then_some((cur, pos, ens, mode))
     }
 
     /// The plain signal that bit `lo` of vector `v` is a copy of: an unconditional
@@ -6561,16 +6814,38 @@ impl<'v> ClockView<'v> {
         found
     }
 
-    /// For a latch `l` written only as `if (clk is low) l = en;`, returns `en`.
-    fn latch_enable(&self, l: &str, clk: &str) -> Option<Expr> {
+    /// A transparent-low latch uses the input at the rising edge. For a
+    /// falling-edge FF use the sampled register itself, never its current input.
+    fn gate_enable(&self, l: &str, clk: &str) -> Option<(Expr, GateMode)> {
         let is_clk = |s: &str| self.resolve(s) == clk;
         let mut found = None;
         for p in self.processes {
             if !driver_keys(&p.body).contains(l) {
                 continue;
             }
-            if found.is_some() || !matches!(p.kind, ProcKind::Comb) {
+            if found.is_some() {
                 return None;
+            }
+            if let ProcKind::Seq { edges } = &p.kind {
+                let [edge] = edges.as_slice() else {
+                    return None;
+                };
+                if edge.posedge || edge.is_async_ctrl || !is_clk(&edge.sig) {
+                    return None;
+                }
+                let (name, _) = single_assign(&p.body)?;
+                if name != l || !nba_write_sigs(&p.body).contains(l) {
+                    return None;
+                }
+                // Both root edges see the previous value before the falling-edge NBA.
+                found = Some((
+                    Expr::Sig {
+                        name: l.to_owned(),
+                        ty: Ty::BIT,
+                    },
+                    GateMode::BothEdges,
+                ));
+                continue;
             }
             let body = match p.body.as_slice() {
                 [Stmt::Block { locals, body }] if locals.is_empty() => body.as_slice(),
@@ -6591,7 +6866,7 @@ impl<'v> ClockView<'v> {
             if name != l {
                 return None;
             }
-            found = Some(en.clone());
+            found = Some((en.clone(), GateMode::RisingOnly));
         }
         found
     }
@@ -6631,7 +6906,7 @@ impl<'a> Lowerer<'a> {
                     .collect();
                 let [ci] = clocks.as_slice() else { continue };
                 let e = &edges[*ci];
-                if let Some((root, pos, ens)) = view.derive(&e.sig, e.posedge, &fns) {
+                if let Some((root, pos, ens, _)) = view.derive(&e.sig, e.posedge, &fns) {
                     procs.push((pi, *ci, root, pos, ens));
                 }
             }
@@ -6645,8 +6920,8 @@ impl<'a> Lowerer<'a> {
                     if !clk_ports.contains(&c.port) || !c.elem.is_empty() {
                         continue;
                     }
-                    if let Some((root, pos, ens)) = view.derive(&c.sig, true, &fns) {
-                        insts.push((ii, cj, root, !pos, ens));
+                    if let Some((root, pos, ens, mode)) = view.derive(&c.sig, true, &fns) {
+                        insts.push((ii, cj, root, !pos, ens, mode));
                     }
                 }
             }
@@ -6666,11 +6941,10 @@ impl<'a> Lowerer<'a> {
                 wrap_with_enable(p, and_all(&ens));
             }
         }
-        for (ii, cj, root, inv, ens) in inst_rewrites {
+        for (ii, cj, root, inv, ens, mode) in inst_rewrites {
             let module = self.m.instances[ii].module.clone();
             let port = self.m.instances[ii].conns[cj].port.clone();
-            let Some((variant, en_port)) = self.clock_variant(&module, &port, inv, !ens.is_empty())
-            else {
+            let Some((variant, en_port)) = self.clock_variant(&module, &port, inv, mode) else {
                 continue;
             };
             let inst_name = self.m.instances[ii].name.clone();
@@ -6732,7 +7006,8 @@ impl<'a> Lowerer<'a> {
                 .iter()
                 .filter(|p| p.dir == Dir::Out && p.ty.w == 1)
             {
-                let Some((root, pos, ens)) = view.derive(&port.name, true, &self.clock_fns) else {
+                let Some((root, pos, ens, mode)) = view.derive(&port.name, true, &self.clock_fns)
+                else {
                     continue;
                 };
                 if !view.is_input(&root) {
@@ -6745,6 +7020,7 @@ impl<'a> Lowerer<'a> {
                         clk: root,
                         inv: !pos,
                         ens,
+                        mode,
                     },
                 ));
             }
@@ -6859,18 +7135,18 @@ impl<'a> Lowerer<'a> {
         module: &str,
         port: &str,
         inv: bool,
-        gated: bool,
+        mode: GateMode,
     ) -> Option<(String, Option<String>)> {
-        if !inv && !gated {
+        if !inv && mode == GateMode::Ungated {
             return Some((module.to_string(), None));
         }
-        let key = (module.to_string(), port.to_string(), inv, gated);
+        let key = (module.to_string(), port.to_string(), inv, mode);
         if let Some(v) = self.cg_variants.get(&key) {
             return v.clone();
         }
         // Guard against cycles while the variant is built.
         self.cg_variants.insert(key.clone(), None);
-        let result = self.build_clock_variant(module, port, inv, gated);
+        let result = self.build_clock_variant(module, port, inv, mode);
         self.cg_variants.insert(key, result.clone());
         result
     }
@@ -6894,7 +7170,7 @@ impl<'a> Lowerer<'a> {
         module: &str,
         port: &str,
         inv: bool,
-        gated: bool,
+        mode: GateMode,
     ) -> Option<(String, Option<String>)> {
         let mut m = self.out.iter().find(|x| x.name == module)?.clone();
         let alias: HashMap<String, String> =
@@ -6937,8 +7213,8 @@ impl<'a> Lowerer<'a> {
                     if e.is_async_ctrl {
                         return self.no_variant(module, port, format!("module '{module}' uses its clock port '{port}' as an asynchronous control"));
                     }
-                    // The falling edge of a gated clock has no enable form.
-                    if gated && e.posedge == inv {
+                    // A latch input cannot stand in for its held falling-edge value.
+                    if mode == GateMode::RisingOnly && e.posedge == inv {
                         return self.no_variant(module, port, format!("module '{module}' has registers on the falling edge of the gated clock '{port}'"));
                     }
                 }
@@ -7009,7 +7285,7 @@ impl<'a> Lowerer<'a> {
         }
         self.used_module_names.insert(name.clone());
         m.name = name.clone();
-        let en_port = if gated {
+        let en_port = if mode != GateMode::Ungated {
             let taken: HashSet<String> = m
                 .ports
                 .iter()
@@ -7060,7 +7336,7 @@ impl<'a> Lowerer<'a> {
         for (ii, cj) in child_rewrites {
             let child = m.instances[ii].module.clone();
             let cport = m.instances[ii].conns[cj].port.clone();
-            let (variant, cen) = self.clock_variant(&child, &cport, inv, gated)?;
+            let (variant, cen) = self.clock_variant(&child, &cport, inv, mode)?;
             m.instances[ii].module = variant;
             if let (Some(cen), Some(en)) = (cen, &en_port) {
                 m.instances[ii].conns.push(hdl::Conn {

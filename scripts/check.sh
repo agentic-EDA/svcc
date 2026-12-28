@@ -32,9 +32,13 @@ if [[ "$profile" == rtl ]]; then
   echo "==> RTL libraries, frontend and typed design tests"
   cargo test --locked --workspace --exclude svcc-front-sv --lib
   cargo test --locked -p svcc-front-sv --tests
-  cargo test --locked -p svcc --test rtl_hdl --test defparam_precedence
+  cargo test --locked -p svcc --test rtl_hdl
   cargo build --locked -p svcc
+  if [[ "${SVCC_RTL_SIM:-0}" == 1 ]]; then
+    cargo test --locked -p svcc --test rtl_lower_sim -- --ignored
+  fi
   if [[ "${SVCC_RTL_PROVE:-0}" == 1 ]]; then
+    cargo test --locked -p svcc --test defparam_precedence
     scripts/rtl_prove.sh
   fi
   echo "RTL CHECKS PASSED (native SystemC suite excluded)."

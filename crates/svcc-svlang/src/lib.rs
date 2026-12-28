@@ -115,8 +115,10 @@ pub mod elab {
     //! Re-exported rather than wrapped: the lowering walks per-instance symbols and items and
     //! matches on every bound expression kind, so a wrapper would mirror the whole model.
 
-    /// Subroutine formal extraction from a `FunctionDecl` CST node.
-    pub use svlang::semantic::expr::extract_subroutine_formals;
+    /// Modified by agentic-EDA to expose svlang's task argument mapping.
+    pub use svlang::semantic::expr::{
+        extract_subroutine_formals, parse_arg_list_slots, resolve_call_arg_map,
+    };
     /// CST child (token or node), for statements whose shape depends on punctuation.
     pub use svlang::syntax::Child;
     /// IEEE 1800-2023 11.6 / 11.8 expression binder and its typed expression arena.

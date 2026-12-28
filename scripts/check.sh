@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
+# Modified by agentic-EDA: add a local RTL profile without native SystemC dependencies.
 set -euo pipefail
+
+profile=full
+if [[ $# == 2 && $1 == --profile && ( $2 == rtl || $2 == full ) ]]; then
+  profile=$2
+elif [[ $# != 0 ]]; then
+  echo "Usage: $0 [--profile rtl|full]" >&2
+  exit 2
+fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -18,6 +27,19 @@ cargo fmt --all -- --check
 
 echo "==> [2/8] cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings
+
+if [[ "$profile" == rtl ]]; then
+  echo "==> RTL libraries, frontend and typed design tests"
+  cargo test --locked --workspace --exclude svcc-front-sv --lib
+  cargo test --locked -p svcc-front-sv --tests
+  cargo test --locked -p svcc --test rtl_hdl --test defparam_precedence
+  cargo build --locked -p svcc
+  if [[ "${SVCC_RTL_PROVE:-0}" == 1 ]]; then
+    scripts/rtl_prove.sh
+  fi
+  echo "RTL CHECKS PASSED (native SystemC suite excluded)."
+  exit 0
+fi
 
 echo "==> [3/8] cargo test --workspace"
 cargo test --workspace

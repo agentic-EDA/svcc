@@ -1,3 +1,4 @@
+// Modified by agentic-EDA: rustfmt the constant assignment pattern.
 //! Explicit-width SystemVerilog emitter for the typed `svcc_ir::hdl` design IR.
 //!
 //! The output is not meant to be pretty. It is the form in which a typed design (lowered from
@@ -516,10 +517,11 @@ impl<'a> Em<'a> {
             if all_plain_const_assigns {
                 for s in &p.body {
                     if let Stmt::Assign {
-                        lhs: Lval {
-                            base: LvBase::Sig { name, ty },
-                            sel: None,
-                        },
+                        lhs:
+                            Lval {
+                                base: LvBase::Sig { name, ty },
+                                sel: None,
+                            },
                         rhs,
                         ..
                     } = s

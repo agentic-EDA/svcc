@@ -392,3 +392,21 @@ Chronological log of verified compiler builds, Z3 equivalence proofs, and latenc
   - `yosys_unsound_counterexamples`: `0`
 - **Notes**: Live-in combinational self-read and sensitivity enforcement active; 0 crashes, 0 C++ compile errors, 0 unsoundness discrepancies against external Yosys 0.71+.
 
+## [2026-12-28T08:41:25+00:00] `DEV0` — Organization fork baseline at upstream f4ef18e
+- **Commit**: `f4ef18e` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `./scripts/check.sh`
+- **Measured Metrics**:
+  - `accellera_live_failed`: `6`
+  - `formatted_gate_exit`: `101`
+  - `unmodified_gate_exit`: `1`
+- **Notes**: Rust 1.101.0 and 1.100.0 stop on rustfmt at svcc-emit-sv/src/hdl_emit.rs:516. A temporary formatting change passed fmt and clippy, then accellera_live failed in stage 3. The expected Accellera toolchain is absent. Temporary source edits reverted. No full gate pass.
+
+## [2026-12-28T08:50:15+00:00] `RTL0` — Format upstream and establish the RTL-only check profile
+- **Commit**: `f4ef18e` (`Linux-x86_64`, `rustc 1.101.0 (4fe83d837 2026-12-22)`)
+- **Command**: `./scripts/check.sh --profile rtl`
+- **Measured Metrics**:
+  - `failed`: `0`
+  - `passed`: `38`
+  - `warning_count`: `0`
+- **Notes**: Removed duplicate frontend unit execution after initial profile run. Native SystemC and optional Z3 suites not run.
+
